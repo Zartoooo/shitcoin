@@ -1,0 +1,23 @@
+[project]
+name = "node"
+version = "0.1.0"
+description = "You would use this to create tx on the SC blockchain, it cannot validate transactions"
+readme = "README.md"
+authors = [
+    { name = "zarto", email = "zarto@DESKTOP-QOM0NRE" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "cryptography>=50.0.2",
+]
+
+[project.scripts]
+node = "node.__main__:main"
+testnode = "testnode.__main__:main"
+
+[tool.uv.build-backend]
+module-name = ["node", "testnode"]
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
