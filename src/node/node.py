@@ -1,27 +1,79 @@
 import socket
 import struct
 import threading
+import uuid
+
+from .discovery import (
+    DEFAULT_BROADCAST_INTERVAL,
+    DEFAULT_DISCOVERY_PORT,
+    DEFAULT_REFRESH_INTERVAL,
+    NodeDiscovery,
+)
+from .packets import (
+    MAX_PACKET_SIZE,
+    PacketType,
+    decode_packet,
+    decode_peers_payload,
+    frame_packet,
+    peers_packet,
+    pong_packet,
+)
 from .utilities import fnv1_64
 
-SC_CLIENT_NODE_PORT = 21842
-MAX_PACKET_SIZE = 1024 * 1024
+SC_CLIENT_NODE_PORT = 6789
 ACCEPT_TIMEOUT = 0.5
 CLIENT_TIMEOUT = 1.0
 
 
 class NodeServer:
-    def __init__(self):
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = SC_CLIENT_NODE_PORT,
+        *,
+        node_id: str | None = None,
+        bootstrap_peers: list | tuple | None = None,
+        discovery: bool = True,
+        discovery_port: int = DEFAULT_DISCOVERY_PORT,
+        discovery_broadcast: bool = True,
+        discovery_targets: list | None = None,
+        broadcast_interval: float = DEFAULT_BROADCAST_INTERVAL,
+        peer_refresh_interval: float = DEFAULT_REFRESH_INTERVAL,
+    ):
+        self.host = host
         self.server: socket.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server.bind(("0.0.0.0", SC_CLIENT_NODE_PORT))
+        self.server.bind((host, port))
+        self.port = self.server.getsockname()[1]
         self.server.listen(16)
         # Timeout so accept() wakes up regularly and Ctrl+C is handled promptly.
         self.server.settimeout(ACCEPT_TIMEOUT)
+
+        self.node_id = node_id or uuid.uuid4().hex
+        self.discovery: NodeDiscovery | None = None
+        if discovery:
+            self.discovery = NodeDiscovery(
+                self.node_id,
+                self.port,
+                discovery_port=discovery_port,
+                broadcast_interval=broadcast_interval,
+                refresh_interval=peer_refresh_interval,
+                bootstrap_peers=bootstrap_peers,
+                broadcast=discovery_broadcast,
+                broadcast_targets=discovery_targets,
+                bind_host=host,
+            )
 
         self.running = threading.Event()
         self.lock = threading.Lock()
         self.clients: set[socket.socket] = set()
         self.threads: list[threading.Thread] = []
+
+    @property
+    def peers(self):
+        if self.discovery is None:
+            return []
+        return self.discovery.peers()
 
     def recv_exact(self, client: socket.socket, size: int) -> bytes:
         data = bytearray()
@@ -43,10 +95,12 @@ class NodeServer:
         return bytes(data)
 
     def listen(self):
-        print(f"[+] Node server listening on 0.0.0.0:{SC_CLIENT_NODE_PORT}")
+        print(f"[+] Node server listening on {self.host}:{self.port}")
         print("[+] Press Ctrl+C to stop")
 
         self.running.set()
+        if self.discovery is not None:
+            self.discovery.start()
 
         try:
             while self.running.is_set():
@@ -85,6 +139,9 @@ class NodeServer:
 
         self.running.clear()
         print("[*] Shutting down, closing all threads...")
+
+        if self.discovery is not None:
+            self.discovery.stop()
 
         try:
             self.server.close()
@@ -144,7 +201,13 @@ class NodeServer:
 
             print(f"[<] {peer} packet received: {length} bytes, checksum OK")
 
-            self.handle_raw_packet(packet, peer)
+            response = self.handle_raw_packet(packet, peer)
+            if response:
+                try:
+                    client.sendall(frame_packet(response))
+                except OSError:
+                    if self.running.is_set():
+                        print(f"[!] {peer} failed to send response")
 
         except (ConnectionError, ValueError, OSError) as e:
             if self.running.is_set():
@@ -153,6 +216,10 @@ class NodeServer:
         finally:
             with self.lock:
                 self.clients.discard(client)
+                try:
+                    self.threads.remove(threading.current_thread())
+                except ValueError:
+                    pass
 
             try:
                 client.close()
@@ -162,16 +229,19 @@ class NodeServer:
             if self.running.is_set():
                 print(f"[-] {peer} disconnected")
 
-    def handle_raw_packet(self, packet: bytes, peer: str = "unknown"):
+    def handle_raw_packet(self, packet: bytes, peer: str = "unknown") -> bytes | None:
         if not packet:
             print(f"[!] {peer} empty packet")
-            return
+            return None
 
-        code = packet[0]
-        message = packet[1:]
+        packet_type, message = decode_packet(packet)
+        if isinstance(packet_type, PacketType):
+            type_label = f"{packet_type.name} ({int(packet_type)}, 0x{int(packet_type):02x})"
+        else:
+            type_label = f"UNKNOWN ({packet_type}, 0x{packet_type:02x})"
 
         print(f"[<] {peer} message received:")
-        print(f"    code -> {code} (0x{code:02x})")
+        print(f"    type -> {type_label}")
         print(f"    size -> {len(message)} bytes")
         print(f"    hex  -> {message.hex() or '<empty>'}")
 
@@ -181,3 +251,23 @@ class NodeServer:
             print("    text -> <not valid utf-8>")
         else:
             print(f"    text -> {text!r}")
+
+        try:
+            if packet_type == PacketType.PING:
+                return pong_packet(message)
+
+            if packet_type == PacketType.GET_PEERS:
+                entries = [p.to_dict() for p in self.peers]
+                print(f"    -> returning {len(entries)} peer(s)")
+                return peers_packet(entries)
+
+            if packet_type == PacketType.PEERS:
+                entries = decode_peers_payload(message)
+                if self.discovery is not None:
+                    added = self.discovery.import_peers(entries, source="packet")
+                    print(f"    -> imported {added} peer(s)")
+                return None
+        except ValueError as exc:
+            print(f"[!] {peer} invalid packet payload: {exc}")
+
+        return None
