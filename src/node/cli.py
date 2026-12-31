@@ -1,0 +1,169 @@
+"""Command-line entry point for running a node."""
+
+import argparse
+from pathlib import Path
+
+from .core.chain import (
+    DEFAULT_ADJUSTMENT_INTERVAL,
+    DEFAULT_BLOCK_REWARD,
+    DEFAULT_INITIAL_DIFFICULTY,
+    DEFAULT_TARGET_BLOCK_TIME,
+    Blockchain,
+)
+from .core.keystore import save_wallet_file
+from .core.wallet import Wallet
+from .network.discovery import DEFAULT_DISCOVERY_PORT
+from .network.peers import parse_peer_address
+from .network.server import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_SYNC_INTERVAL, NodeServer
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="node",
+        description="Run a SC blockchain node",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help="TCP listen host (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help="TCP listen port (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--discovery",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable peer discovery (default: enabled)",
+    )
+    parser.add_argument(
+        "--discovery-port",
+        type=int,
+        default=DEFAULT_DISCOVERY_PORT,
+        help="UDP discovery port (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-broadcast",
+        dest="discovery_broadcast",
+        action="store_false",
+        default=True,
+        help="Disable UDP LAN broadcasting (bootstrap and peer exchange still work)",
+    )
+    parser.add_argument(
+        "--bootstrap",
+        action="append",
+        default=[],
+        metavar="HOST:PORT",
+        help="Bootstrap peer address (repeatable)",
+    )
+    parser.add_argument(
+        "--block-time",
+        type=float,
+        default=DEFAULT_TARGET_BLOCK_TIME,
+        help="Target seconds between blocks (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--difficulty-window",
+        type=int,
+        default=DEFAULT_ADJUSTMENT_INTERVAL,
+        help="Blocks between difficulty retargets (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--initial-difficulty",
+        type=float,
+        default=DEFAULT_INITIAL_DIFFICULTY,
+        help="Initial mining difficulty for the genesis target (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--block-reward",
+        type=float,
+        default=DEFAULT_BLOCK_REWARD,
+        help="Coins rewarded to the miner per block (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--sync-interval",
+        type=float,
+        default=DEFAULT_SYNC_INTERVAL,
+        help="Seconds between peer chain sync attempts (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default="sc-data",
+        metavar="DIR",
+        help="Directory for persisted chain state (default: %(default)s)",
+    )
+    parser.add_argument("--tls-cert", metavar="PATH", help="TLS server certificate (PEM)")
+    parser.add_argument("--tls-key", metavar="PATH", help="TLS server private key (PEM)")
+    parser.add_argument("--tls-ca", metavar="PATH", help="CA bundle for peer/client verification")
+    parser.add_argument(
+        "--tls-require-client-cert",
+        action="store_true",
+        help="Require clients and peers to present a trusted TLS certificate",
+    )
+    return parser
+
+
+def open_blockchain(data_dir: Path | str, **options) -> Blockchain:
+    """Load ``<data_dir>/chain.dat`` if present, otherwise create and save a new chain."""
+    chain_path = Path(data_dir) / "chain.dat"
+    if chain_path.exists():
+        blockchain = Blockchain.load(chain_path)
+        print(f"[*] Loaded chain from {chain_path} (height {blockchain.height})")
+        return blockchain
+    blockchain = Blockchain(**options)
+    blockchain.storage_path = chain_path
+    blockchain.save()
+    print(f"[*] Created chain state at {chain_path}")
+    return blockchain
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if (args.tls_cert is None) != (args.tls_key is None):
+        parser.error("--tls-cert and --tls-key must be provided together")
+    if args.tls_require_client_cert and args.tls_cert is None:
+        parser.error("--tls-require-client-cert requires --tls-cert and --tls-key")
+
+    try:
+        bootstrap_peers = [parse_peer_address(entry) for entry in args.bootstrap]
+        blockchain = open_blockchain(
+            args.data_dir,
+            target_block_time=args.block_time,
+            adjustment_interval=args.difficulty_window,
+            initial_difficulty=args.initial_difficulty,
+            block_reward=args.block_reward,
+        )
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+    wallet = Wallet()
+
+    print(f"address -> {wallet.get_address()}")
+    print(f"mnemonic -> {wallet.get_mnemonic()}")
+    print(f"secret -> {wallet.get_secret_string()}")
+    save_wallet_file(wallet)
+
+    try:
+        server = NodeServer(
+            host=args.host,
+            port=args.port,
+            node_id=wallet.get_address(),
+            blockchain=blockchain,
+            bootstrap_peers=bootstrap_peers,
+            discovery=args.discovery,
+            discovery_port=args.discovery_port,
+            discovery_broadcast=args.discovery_broadcast,
+            sync_interval=args.sync_interval,
+            tls_certfile=args.tls_cert,
+            tls_keyfile=args.tls_key,
+            tls_ca_file=args.tls_ca,
+            tls_require_client_cert=args.tls_require_client_cert,
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    server.listen()

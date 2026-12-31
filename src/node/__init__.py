@@ -1,16 +1,39 @@
-from .address import (
+"""SC blockchain node library."""
+
+from .core import (
+    TX_STATUS,
+    Block,
+    Blockchain,
+    BlockchainError,
+    MnemonicError,
+    Transaction,
+    Wallet,
     WalletAddressError,
     decode_address,
+    difficulty_from_target,
     encode_address,
+    entropy_to_mnemonic,
+    generate_mnemonic,
     is_valid_address,
+    mnemonic_to_entropy,
+    mnemonic_to_seed,
+    target_from_difficulty,
+    validate_mnemonic,
 )
-from .discovery import NodeDiscovery, Peer, PeerManager
-from .node import NodeServer
-from .packets import PacketType
-from .transaction import TX_STATUS, Transaction
-from .wallet import Wallet
+from .network import (
+    NodeDiscovery,
+    NodeServer,
+    PacketType,
+    Peer,
+    PeerManager,
+    parse_peer_address,
+)
 
 __all__ = [
+    "Block",
+    "Blockchain",
+    "BlockchainError",
+    "MnemonicError",
     "NodeDiscovery",
     "NodeServer",
     "PacketType",
@@ -21,6 +44,14 @@ __all__ = [
     "Wallet",
     "WalletAddressError",
     "decode_address",
+    "difficulty_from_target",
     "encode_address",
+    "entropy_to_mnemonic",
+    "generate_mnemonic",
     "is_valid_address",
+    "mnemonic_to_entropy",
+    "mnemonic_to_seed",
+    "parse_peer_address",
+    "target_from_difficulty",
+    "validate_mnemonic",
 ]

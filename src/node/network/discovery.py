@@ -1,17 +1,27 @@
 """Peer discovery via UDP broadcast and peer exchange."""
 
+import contextlib
 import json
+import math
 import socket
 import threading
 import time
-from dataclasses import dataclass, field
 
+from ..core.security import strict_json_loads
 from .packets import (
+    MAX_PEERS_PER_PAYLOAD,
     PROTOCOL_VERSION,
     PacketType,
     decode_peers_payload,
     recv_packet,
     send_get_peers,
+)
+from .peers import (
+    MAX_NODE_ID_LENGTH,
+    Peer,
+    PeerManager,
+    parse_peer_address,
+    validate_node_id,
 )
 
 DEFAULT_DISCOVERY_PORT = 21843
@@ -19,99 +29,19 @@ DEFAULT_BROADCAST_INTERVAL = 5.0
 DEFAULT_REFRESH_INTERVAL = 30.0
 DEFAULT_REQUEST_TIMEOUT = 2.0
 DISCOVERY_MAGIC = b"SCND1"
+MAX_DISCOVERY_PACKET = 4096
 
-
-def parse_peer_address(value: str | tuple[str, int]) -> tuple[str, int]:
-    if isinstance(value, (tuple, list)):
-        if len(value) != 2:
-            raise ValueError("Peer address tuple must be (host, port)")
-        host, port = value
-        if not isinstance(host, str) or not host:
-            raise ValueError("Invalid peer host")
-        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise ValueError("Invalid peer port")
-        return host, port
-
-    if not isinstance(value, str):
-        raise TypeError("Peer address must be a string or (host, port) tuple")
-
-    value = value.strip()
-    if value.startswith("["):
-        host, sep, rest = value[1:].partition("]")
-        if not sep or not rest.startswith(":"):
-            raise ValueError("Invalid peer address")
-        port_str = rest[1:]
-    else:
-        host, sep, port_str = value.rpartition(":")
-        if not sep:
-            raise ValueError("Peer address must be HOST:PORT")
-
-    if not host or not port_str.isdigit():
-        raise ValueError("Peer address must be HOST:PORT")
-    port = int(port_str)
-    if not 1 <= port <= 65535:
-        raise ValueError("Peer port must be between 1 and 65535")
-    return host, port
-
-
-@dataclass
-class Peer:
-    host: str
-    port: int
-    node_id: str | None = None
-    source: str = "unknown"
-    last_seen: float = field(default_factory=time.monotonic)
-
-    def to_dict(self) -> dict[str, object]:
-        data: dict[str, object] = {"host": self.host, "port": self.port}
-        if self.node_id:
-            data["node_id"] = self.node_id
-        return data
-
-
-class PeerManager:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._peers: dict[tuple[str, int], Peer] = {}
-
-    def add(
-        self,
-        host: str,
-        port: int,
-        node_id: str | None = None,
-        source: str = "unknown",
-    ) -> bool:
-        if not isinstance(host, str) or not host:
-            raise ValueError("Invalid peer host")
-        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise ValueError("Invalid peer port")
-        if node_id is not None and not isinstance(node_id, str):
-            raise TypeError("Peer node_id must be a string")
-
-        key = (host, port)
-        now = time.monotonic()
-        with self._lock:
-            existing = self._peers.get(key)
-            if existing is not None:
-                existing.last_seen = now
-                if node_id:
-                    existing.node_id = node_id
-                return False
-
-            self._peers[key] = Peer(host, port, node_id, source, now)
-            return True
-
-    def remove(self, host: str, port: int) -> bool:
-        with self._lock:
-            return self._peers.pop((host, port), None) is not None
-
-    def peers(self) -> list[Peer]:
-        with self._lock:
-            return list(self._peers.values())
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._peers)
+__all__ = [
+    "DEFAULT_BROADCAST_INTERVAL",
+    "DEFAULT_DISCOVERY_PORT",
+    "DEFAULT_REFRESH_INTERVAL",
+    "DEFAULT_REQUEST_TIMEOUT",
+    "DISCOVERY_MAGIC",
+    "NodeDiscovery",
+    "Peer",
+    "PeerManager",
+    "parse_peer_address",
+]
 
 
 def _discover_local_addresses() -> set[str]:
@@ -143,13 +73,29 @@ class NodeDiscovery:
         broadcast_targets: list[str | tuple[str, int]] | None = None,
         bind_host: str = "0.0.0.0",
         verbose: bool = True,
+        ssl_context=None,
     ):
         if not isinstance(node_id, str) or not node_id:
             raise ValueError("node_id must be a non-empty string")
-        if isinstance(tcp_port, bool) or not isinstance(tcp_port, int) or not 1 <= tcp_port <= 65535:
+        if (
+            isinstance(tcp_port, bool)
+            or not isinstance(tcp_port, int)
+            or not 1 <= tcp_port <= 65535
+        ):
             raise ValueError("tcp_port must be between 1 and 65535")
-        if broadcast_interval <= 0 or refresh_interval <= 0 or request_timeout <= 0:
-            raise ValueError("Discovery intervals and timeout must be positive")
+        for name, value in (
+            ("broadcast_interval", broadcast_interval),
+            ("refresh_interval", refresh_interval),
+            ("request_timeout", request_timeout),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be a finite positive number")
+        validate_node_id(node_id)
 
         self.node_id = node_id
         self.tcp_port = tcp_port
@@ -160,6 +106,7 @@ class NodeDiscovery:
         self.broadcast = broadcast
         self.bind_host = bind_host
         self.verbose = verbose
+        self._ssl_context = ssl_context
 
         self.manager = PeerManager()
         self._bootstrap = [parse_peer_address(p) for p in (bootstrap_peers or [])]
@@ -209,11 +156,9 @@ class NodeDiscovery:
             return False
         return self.manager.add(host, port, node_id, source)
 
-    def import_peers(
-        self, entries: list[dict[str, object]], source: str = "gossip"
-    ) -> int:
+    def import_peers(self, entries: list[dict[str, object]], source: str = "gossip") -> int:
         added = 0
-        for entry in entries:
+        for entry in entries[:MAX_PEERS_PER_PAYLOAD]:
             host = entry.get("host")
             port = entry.get("port")
             node_id = entry.get("node_id")
@@ -226,7 +171,7 @@ class NodeDiscovery:
             try:
                 if self.add_peer(host, port, node_id, source):
                     added += 1
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
         return added
 
@@ -268,10 +213,8 @@ class NodeDiscovery:
         sock = self._udp
         self._udp = None
         if sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
 
         for thread in self._threads:
             if thread is threading.current_thread():
@@ -288,10 +231,8 @@ class NodeDiscovery:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if hasattr(socket, "SO_REUSEPORT"):
-            try:
+            with contextlib.suppress(OSError):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            except OSError:
-                pass
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         sock.bind((self.bind_host, self.discovery_port))
         sock.settimeout(0.5)
@@ -318,18 +259,16 @@ class NodeDiscovery:
 
         for host, port in self._broadcast_targets:
             target_port = port if port is not None else self.discovery_port
-            try:
+            with contextlib.suppress(OSError):
                 sock.sendto(message, (host, target_port))
-            except OSError:
-                pass
 
     def _handle_announcement(self, data: bytes, address: tuple[str, int]) -> None:
-        if not data.startswith(DISCOVERY_MAGIC):
+        if len(data) > MAX_DISCOVERY_PACKET or not data.startswith(DISCOVERY_MAGIC):
             return
 
         try:
-            payload = json.loads(data[len(DISCOVERY_MAGIC):].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = strict_json_loads(data[len(DISCOVERY_MAGIC) :])
+        except UnicodeDecodeError, ValueError, TypeError:
             return
         if not isinstance(payload, dict):
             return
@@ -339,7 +278,11 @@ class NodeDiscovery:
 
         node_id = payload.get("node_id")
         tcp_port = payload.get("tcp_port")
-        if not isinstance(node_id, str) or not node_id:
+        if not isinstance(node_id, str) or not node_id or len(node_id) > MAX_NODE_ID_LENGTH:
+            return
+        try:
+            validate_node_id(node_id)
+        except TypeError, ValueError:
             return
         if isinstance(tcp_port, bool) or not isinstance(tcp_port, int):
             return
@@ -366,7 +309,7 @@ class NodeDiscovery:
 
             try:
                 data, address = sock.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -374,10 +317,18 @@ class NodeDiscovery:
             self._handle_announcement(data, address)
 
     def query_peer(self, host: str, port: int) -> list[dict[str, object]]:
-        with socket.create_connection((host, port), timeout=self.request_timeout) as sock:
-            sock.settimeout(self.request_timeout)
-            send_get_peers(sock)
-            packet_type, payload = recv_packet(sock)
+        with socket.create_connection((host, port), timeout=self.request_timeout) as raw_sock:
+            raw_sock.settimeout(self.request_timeout)
+            sock = raw_sock
+            if self._ssl_context is not None:
+                sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=host)
+                sock.settimeout(self.request_timeout)
+            try:
+                send_get_peers(sock)
+                packet_type, payload = recv_packet(sock)
+            finally:
+                if sock is not raw_sock:
+                    sock.close()
 
         if packet_type != PacketType.PEERS:
             return []
@@ -391,15 +342,12 @@ class NodeDiscovery:
                 continue
             try:
                 entries = self.query_peer(peer.host, peer.port)
-            except (ConnectionError, OSError, ValueError):
+            except ConnectionError, OSError, ValueError:
                 continue
 
             added = self.import_peers(entries, source="gossip")
             if added and self.verbose:
-                print(
-                    f"[*] Peer exchange with {peer.host}:{peer.port} "
-                    f"added {added} peer(s)"
-                )
+                print(f"[*] Peer exchange with {peer.host}:{peer.port} added {added} peer(s)")
 
     def _peer_loop(self) -> None:
         while self._running.is_set():

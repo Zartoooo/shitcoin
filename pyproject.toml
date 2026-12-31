@@ -1,7 +1,7 @@
 [project]
 name = "node"
 version = "0.1.0"
-description = "You would use this to create tx on the SC blockchain, it cannot validate transactions"
+description = "SC proof-of-work cryptocurrency: node, miner, and network explorer dashboard"
 readme = "README.md"
 authors = [
     { name = "zarto", email = "zarto@DESKTOP-QOM0NRE" }
@@ -12,12 +12,30 @@ dependencies = [
 ]
 
 [project.scripts]
-node = "node.__main__:main"
+app = "app.cli:main"
+miner = "miner.cli:main"
+node = "node.cli:main"
 testnode = "testnode.__main__:main"
 
 [tool.uv.build-backend]
-module-name = ["node", "testnode"]
+module-name = ["app", "miner", "node", "testnode"]
 
 [build-system]
-requires = ["uv_build>=0.12.19,<0.13.0"]
+requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
