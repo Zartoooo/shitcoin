@@ -286,6 +286,10 @@ def write_tor_config(
     hidden_service_port: int | None = None,
     target_host: str = "127.0.0.1",
     target_port: int | None = None,
+    data_dir: str | os.PathLike[str] | None = None,
+    onion_dir: str | os.PathLike[str] | None = None,
+    log_path: str | os.PathLike[str] | None = None,
+    config_path: str | os.PathLike[str] | None = None,
 ) -> TorConfig:
     """Create a minimal cross-platform torrc for a service or client proxy."""
     if socks_port is not None and (
@@ -315,29 +319,33 @@ def write_tor_config(
     if str(base).strip() == "":
         raise TorError("Tor directory must not be empty")
     base = _secure_directory(base)
-    data_dir = _secure_directory(base / "data")
-    log_path = base / "tor.log"
-    config_path = base / "torrc"
+    data = _secure_directory(Path(data_dir).expanduser() if data_dir is not None else base / "data")
+    log = Path(log_path).expanduser() if log_path is not None else base / "tor.log"
+    config_file = Path(config_path).expanduser() if config_path is not None else base / "torrc"
+    _secure_directory(log.parent)
+    _secure_directory(config_file.parent)
     lines = [
-        f"DataDirectory {_torrc_value(str(data_dir.resolve()))}",
-        f"Log notice file {_torrc_value(str(log_path.resolve()))}",
+        f"DataDirectory {_torrc_value(str(data.resolve()))}",
+        f"Log notice file {_torrc_value(str(log.resolve()))}",
     ]
-    onion_dir: Path | None = None
+    onion: Path | None = None
     if socks_port is None:
         lines.append("SocksPort 0")
     else:
         lines.append(f"SocksPort {DEFAULT_TOR_HOST}:{socks_port}")
     if hidden_service_port is not None and target_port is not None:
-        onion_dir = _secure_directory(base / "onion")
-        lines.append(f"HiddenServiceDir {_torrc_value(str(onion_dir.resolve()))}")
+        onion = _secure_directory(
+            Path(onion_dir).expanduser() if onion_dir is not None else base / "onion"
+        )
+        lines.append(f"HiddenServiceDir {_torrc_value(str(onion.resolve()))}")
         lines.append(f"HiddenServicePort {hidden_service_port} {target_host}:{target_port}")
-    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    config_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return TorConfig(
         base_dir=base,
-        config_path=config_path,
-        data_dir=data_dir,
-        log_path=log_path,
-        onion_dir=onion_dir,
+        config_path=config_file,
+        data_dir=data,
+        log_path=log,
+        onion_dir=onion,
     )
 
 
@@ -455,16 +463,24 @@ class TorOnionService(_TorProcess):
             raise ValueError("Onion port must be an integer between 1 and 65535")
         self.onion_host: str | None = None
         self.config: TorConfig | None = None
+        self.instance_dir: Path | None = None
 
     def start(self) -> str:
         if self.onion_host is not None:
             return self.onion_host
+        base = Path(self.base_dir).expanduser()
+        instance_dir = base / f"run-{os.getpid()}-{secrets.token_hex(3)}"
+        self.instance_dir = instance_dir
         config = write_tor_config(
-            self.base_dir,
+            base,
             socks_port=None,
             hidden_service_port=self.onion_port,
             target_host=self.target_host,
             target_port=self.target_port,
+            data_dir=instance_dir / "data",
+            log_path=instance_dir / "tor.log",
+            config_path=instance_dir / "torrc",
+            onion_dir=base / "onion",
         )
         self.config = config
         hostname_path = config.onion_dir / "hostname" if config.onion_dir else None
@@ -495,6 +511,10 @@ class TorOnionService(_TorProcess):
 
     def stop(self) -> None:
         super().stop()
+        instance_dir = self.instance_dir
+        self.instance_dir = None
+        if instance_dir is not None and self.onion_host is not None:
+            shutil.rmtree(instance_dir, ignore_errors=True)
 
     def __enter__(self) -> TorOnionService:
         self.start()
