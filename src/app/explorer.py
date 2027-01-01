@@ -25,23 +25,40 @@ def fetch_node_state(
     timeout: float = 2.0,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    socks_proxy: object | None = None,
 ) -> tuple[dict[str, object], list[Block], list[Transaction], list[dict[str, object]]]:
     """Fetch info, blocks, mempool and peers from a node."""
     try:
         with NodeTestClient(
-            node_host, node_port, timeout=timeout, ssl_context=ssl_context
+            node_host,
+            node_port,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            socks_proxy=socks_proxy,
         ) as client:
             info = client.get_info()
         with NodeTestClient(
-            node_host, node_port, timeout=timeout, ssl_context=ssl_context
+            node_host,
+            node_port,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            socks_proxy=socks_proxy,
         ) as client:
             blocks = client.get_chain()
         with NodeTestClient(
-            node_host, node_port, timeout=timeout, ssl_context=ssl_context
+            node_host,
+            node_port,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            socks_proxy=socks_proxy,
         ) as client:
             mempool = client.get_mempool()
         with NodeTestClient(
-            node_host, node_port, timeout=timeout, ssl_context=ssl_context
+            node_host,
+            node_port,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            socks_proxy=socks_proxy,
         ) as client:
             peers = client.get_peers()
     except (OSError, ValueError, ConnectionError) as exc:
@@ -107,11 +124,16 @@ def fetch_explorer_overview(
     timeout: float = 2.0,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    socks_proxy: object | None = None,
 ) -> dict[str, object]:
     """Return live overview data for the explorer landing page."""
     try:
         info, blocks, mempool, peers = fetch_node_state(
-            node_host, node_port, timeout, ssl_context=ssl_context
+            node_host,
+            node_port,
+            timeout,
+            ssl_context=ssl_context,
+            socks_proxy=socks_proxy,
         )
     except ExplorerNodeError as exc:
         return {
@@ -215,10 +237,15 @@ def fetch_explorer_block(
     timeout: float = 2.0,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    socks_proxy: object | None = None,
 ) -> dict[str, object]:
     """Return a block by height or hash."""
     info, blocks, _mempool, _peers = fetch_node_state(
-        node_host, node_port, timeout, ssl_context=ssl_context
+        node_host,
+        node_port,
+        timeout,
+        ssl_context=ssl_context,
+        socks_proxy=socks_proxy,
     )
     value = identifier.strip()
     if not value:
@@ -275,10 +302,15 @@ def fetch_explorer_tx(
     timeout: float = 2.0,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    socks_proxy: object | None = None,
 ) -> dict[str, object]:
     """Return a confirmed or pending transaction by id."""
     _info, blocks, mempool, _peers = fetch_node_state(
-        node_host, node_port, timeout, ssl_context=ssl_context
+        node_host,
+        node_port,
+        timeout,
+        ssl_context=ssl_context,
+        socks_proxy=socks_proxy,
     )
     value = tx_id.strip()
     if not value:
@@ -332,13 +364,18 @@ def fetch_explorer_address(
     timeout: float = 2.0,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    socks_proxy: object | None = None,
 ) -> dict[str, object]:
     """Return balance, transaction history and mining activity for an address."""
     if not is_valid_address(address):
         raise ValueError("Invalid address")
     address = Wallet.from_address(address).get_address()
     info, blocks, mempool, _peers = fetch_node_state(
-        node_host, node_port, timeout, ssl_context=ssl_context
+        node_host,
+        node_port,
+        timeout,
+        ssl_context=ssl_context,
+        socks_proxy=socks_proxy,
     )
     block_reward = _block_reward(info)
     balances = Blockchain.balances_for_blocks(blocks, block_reward)
@@ -459,13 +496,18 @@ def search_explorer(
     timeout: float = 2.0,
     *,
     ssl_context: ssl.SSLContext | None = None,
+    socks_proxy: object | None = None,
 ) -> dict[str, object]:
     """Resolve a block height/hash, transaction id, or address to an explorer URL."""
     value = query.strip()
     if not value:
         raise ValueError("Search query is empty")
     _info, blocks, mempool, _peers = fetch_node_state(
-        node_host, node_port, timeout, ssl_context=ssl_context
+        node_host,
+        node_port,
+        timeout,
+        ssl_context=ssl_context,
+        socks_proxy=socks_proxy,
     )
 
     def result(kind: str, url: str, label: str) -> dict[str, object]:

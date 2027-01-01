@@ -29,6 +29,8 @@ standalone miner package, and a network showcase dashboard.
   passphrase-encrypted keystores)
 - Cross-platform Tor support: one-flag onion service hosting, native SOCKS5 client (no
   torsocks/proxychains needed), automatic `.onion` handling and auto-started local Tor
+- Bitcoin Core-style Tkinter desktop wallet (`wallet`) with Overview/Send/Receive/Transactions
+  tabs, local key generation/import, encrypted backups, transaction signing and Tor support
 - A `testnode` client for sending custom packets to a running node
 
 ## Project Structure
@@ -64,6 +66,10 @@ src/
     dashboard.py           HTTP dashboard, explorer/wallet API and HTML/JS UI
     explorer.py            Read-only explorer data helpers backed by a live node
     cli.py                 `app` command-line entry point
+  wallet_app/
+    service.py             Headless wallet, node RPC and import/export logic
+    gui.py                 Bitcoin Core-style Tkinter desktop wallet UI
+    cli.py                 `wallet` command-line launcher
   testnode/
     __init__.py
     __main__.py            `testnode` command-line entry point
@@ -202,6 +208,55 @@ uv run testnode --host <address>.onion --port 6789 --code 3 --message hello --to
 Use `--tor-binary PATH` if Tor is in a non-standard location and `--tor-dir DIR` to choose
 where auto-generated Tor config/data is stored. Node, miner and client configs are plain
 `torrc` files and work the same way on macOS, Linux and Windows.
+
+### Run the desktop wallet
+
+```bash
+uv run wallet
+```
+
+This opens a Bitcoin Core-style Tkinter wallet that talks to a local node on
+`127.0.0.1:6789`. On first launch it loads the first `.scw` wallet in `sc-wallets/`, or
+creates and saves a new one there automatically. Menu and tab features:
+
+- **Overview**: total/available balance, pending in/out, fees earned, blocks mined, chain
+  height and recent transactions
+- **Send**: recipient, amount and priority fee in shittings; signs locally and broadcasts via
+  the node RPC
+- **Receive**: full wallet address with copy button, seed phrase and private key viewers
+- **Transactions**: confirmed and pending history with direction, fee, counterparty, block
+  height, confirmations and full details
+- **File menu**: New Wallet, Open Wallet, Import Wallet (secret, seed phrase, `.scw` or
+  keystore JSON), Save Wallet, unencrypted `.scw` backup and passphrase-encrypted `.json`
+  backup
+- **Tools → Node Connection**: switch node host/port/timeout at runtime
+
+Wallet options:
+
+```text
+--host HOST                 Node host (default: 127.0.0.1)
+--port PORT                 Node port (default: 6789)
+--timeout SECONDS           Request timeout (default: 5, or 30 with Tor)
+--wallet-file PATH          Open .scw, seed phrase or keystore JSON on startup
+--wallet-dir DIR            Saved .scw wallet directory (default: sc-wallets)
+--tor                       Connect to the node through Tor
+--socks-proxy HOST:PORT     Use an existing SOCKS5 proxy
+--tor-dir DIR               Auto-started Tor client data directory
+--tor-binary PATH           Path to the tor executable
+--tls-ca PATH               CA bundle for verifying a TLS node
+--tls-cert PATH             Client certificate for mutual TLS
+--tls-key PATH              Client private key for mutual TLS
+```
+
+For a `.onion` node, pass `--tor` and the printed onion address:
+
+```bash
+uv run wallet --tor --host <address>.onion --port 6789
+```
+
+Paper-wallet style backups (`.scw`) contain the unencrypted private key; the GUI warns before
+writing them. Prefer **File → Encrypted Backup (.json)** for passphrase-protected scrypt +
+AES-GCM backups.
 
 ### Run the network showcase dashboard
 

@@ -16,9 +16,10 @@ app = "app.cli:main"
 miner = "miner.cli:main"
 node = "node.cli:main"
 testnode = "testnode.__main__:main"
+wallet = "wallet_app.cli:main"
 
 [tool.uv.build-backend]
-module-name = ["app", "miner", "node", "testnode"]
+module-name = ["app", "miner", "node", "testnode", "wallet_app"]
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]
