@@ -12,6 +12,7 @@ import contextlib
 import ipaddress
 import math
 import os
+import secrets
 import shutil
 import socket
 import struct
@@ -503,13 +504,22 @@ class TorOnionService(_TorProcess):
         self.stop()
 
 
+def _probe_socks(host: str, port: int, timeout: float = 0.5) -> bool:
+    """Return True when a SOCKS5 proxy answers the unauthenticated method greeting."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(bytes((_SOCKS5_VERSION, 1, 0x00)))
+            reply = _recv_exact(sock, 2)
+            return reply == bytes((_SOCKS5_VERSION, 0x00))
+    except OSError, TorError:
+        return False
+
+
 def _find_local_tor_proxy() -> tuple[str, int] | None:
     for port in (DEFAULT_TOR_SOCKS_PORT, DEFAULT_TOR_BROWSER_SOCKS_PORT):
-        try:
-            with socket.create_connection((DEFAULT_TOR_HOST, port), timeout=0.25):
-                return DEFAULT_TOR_HOST, port
-        except OSError:
-            continue
+        if _probe_socks(DEFAULT_TOR_HOST, port):
+            return DEFAULT_TOR_HOST, port
     return None
 
 
@@ -543,6 +553,7 @@ class TorClientProxy(_TorProcess):
         self.explicit_proxy = parse_socks_proxy(proxy) if proxy is not None else None
         self.proxy: tuple[str, int] | None = None
         self.config: TorConfig | None = None
+        self.instance_dir: Path | None = None
 
     def start(self) -> tuple[str, int]:
         if self.proxy is not None:
@@ -555,8 +566,11 @@ class TorClientProxy(_TorProcess):
             self.proxy = existing
             return self.proxy
         port = _find_free_port()
+        base = Path(self.base_dir).expanduser()
+        instance_dir = base / f"run-{os.getpid()}-{secrets.token_hex(3)}"
+        self.instance_dir = instance_dir
         config = write_tor_config(
-            self.base_dir,
+            instance_dir,
             socks_port=port,
             hidden_service_port=None,
         )
@@ -566,12 +580,10 @@ class TorClientProxy(_TorProcess):
         try:
             while time.monotonic() < deadline:
                 self._check_process(config.log_path)
-                try:
-                    with socket.create_connection((DEFAULT_TOR_HOST, port), timeout=0.25):
-                        self.proxy = (DEFAULT_TOR_HOST, port)
-                        return self.proxy
-                except OSError:
-                    time.sleep(0.2)
+                if _probe_socks(DEFAULT_TOR_HOST, port):
+                    self.proxy = (DEFAULT_TOR_HOST, port)
+                    return self.proxy
+                time.sleep(0.2)
             tail = _log_tail(config.log_path)
             detail = f": {tail}" if tail else ""
             raise TorError(f"Timed out waiting for Tor SOCKS5 proxy{detail}")
@@ -580,9 +592,11 @@ class TorClientProxy(_TorProcess):
             raise
 
     def stop(self) -> None:
-        if self.process is None:
-            return
         super().stop()
+        instance_dir = self.instance_dir
+        self.instance_dir = None
+        if instance_dir is not None and self.proxy is not None:
+            shutil.rmtree(instance_dir, ignore_errors=True)
 
     def __enter__(self) -> TorClientProxy:
         self.start()

@@ -20,6 +20,7 @@ from node.network.tor import (
     TorClientProxy,
     TorError,
     TorOnionService,
+    _probe_socks,
     find_tor_binary,
     is_onion_host,
     parse_socks_proxy,
@@ -337,6 +338,55 @@ class TorTransportTests(unittest.TestCase):
             proxy = TorClientProxy("127.0.0.1:9123", base_dir=root / "client")
             self.assertEqual(proxy.start(), ("127.0.0.1", 9123))
             proxy.stop()
+
+    def test_probe_socks_and_isolated_auto_client_instances(self) -> None:
+        proxy = FakeSocks5Proxy()
+        proxy.start()
+        self.addCleanup(proxy.close)
+        self.assertTrue(_probe_socks(proxy.host, proxy.port))
+
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.terminated = False
+
+            def poll(self) -> int | None:
+                return 0 if self.terminated else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_tor = root / "tor"
+            fake_tor.write_text("", encoding="utf-8")
+            processes = [FakeProcess(), FakeProcess()]
+
+            with (
+                mock.patch("node.network.tor._find_local_tor_proxy", return_value=None),
+                mock.patch("node.network.tor._probe_socks", return_value=True),
+                mock.patch("node.network.tor._find_free_port", side_effect=[9101, 9102]),
+                mock.patch("node.network.tor.subprocess.Popen", side_effect=processes),
+            ):
+                first = TorClientProxy(base_dir=root / "client", tor_binary=fake_tor)
+                second = TorClientProxy(base_dir=root / "client", tor_binary=fake_tor)
+                first.start()
+                second.start()
+                self.assertIsNotNone(first.instance_dir)
+                self.assertIsNotNone(second.instance_dir)
+                assert first.instance_dir is not None
+                assert second.instance_dir is not None
+                self.assertNotEqual(first.instance_dir, second.instance_dir)
+                self.assertNotEqual(first.proxy, second.proxy)
+                first_dir = first.instance_dir
+                second_dir = second.instance_dir
+                first.stop()
+                second.stop()
+                self.assertFalse(first_dir.exists())
+                self.assertFalse(second_dir.exists())
+                self.assertTrue(all(process.terminated for process in processes))
 
     def test_cli_tor_flags(self) -> None:
         node_args = build_node_parser().parse_args(

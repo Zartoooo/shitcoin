@@ -14,3 +14,5 @@ sc-data/
 sc-wallets/
 sc-tor/
 sc-tor-client/
+*.scw
+*.keystore.json
