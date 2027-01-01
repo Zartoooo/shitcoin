@@ -14,6 +14,7 @@ from node.core.address import is_valid_address
 from node.core.block import Block
 from node.core.wallet import Wallet
 from node.network.server import DEFAULT_PORT
+from node.network.tor import parse_socks_proxy
 from testnode.client import DEFAULT_HOST, NodeTestClient
 
 MAX_NONCE = 0xFFFFFFFFFFFFFFFF
@@ -172,6 +173,7 @@ class Miner:
         refresh_interval: float = 2.0,
         workers: int | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        socks_proxy: object | None = None,
     ) -> None:
         if (
             isinstance(refresh_interval, bool)
@@ -206,6 +208,7 @@ class Miner:
         self.refresh_interval = float(refresh_interval)
         self.workers = workers
         self.ssl_context = ssl_context
+        self.socks_proxy = parse_socks_proxy(socks_proxy) if socks_proxy is not None else None
 
     def _client(self) -> NodeTestClient:
         return NodeTestClient(
@@ -213,6 +216,7 @@ class Miner:
             self.port,
             timeout=self.timeout,
             ssl_context=self.ssl_context,
+            socks_proxy=self.socks_proxy,
         )
 
     def fetch_work(self) -> Block:

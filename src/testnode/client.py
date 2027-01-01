@@ -8,6 +8,13 @@ from node.core.wallet import Wallet
 from node.network import packets
 from node.network.packets import PROTOCOL_VERSION, PacketType
 from node.network.server import DEFAULT_PORT
+from node.network.tor import (
+    DEFAULT_TOR_HOST,
+    DEFAULT_TOR_SOCKS_PORT,
+    is_onion_host,
+    parse_socks_proxy,
+    socks5_connect,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 
@@ -18,7 +25,9 @@ class NodeTestClient:
     Wire format: 8 byte truncated SHA-256 checksum of the packet, 4 byte
     network-order packet length, then the packet itself (message code byte +
     payload). The checksum is computed automatically. Pass an ``ssl_context``
-    to connect to a TLS-enabled node.
+    to connect to a TLS-enabled node, or ``socks_proxy`` to connect through a
+    SOCKS5/Tor proxy. ``.onion`` hosts automatically use a local Tor SOCKS5
+    proxy on 127.0.0.1:9050 unless ``socks_proxy`` is provided.
     """
 
     def __init__(
@@ -28,6 +37,7 @@ class NodeTestClient:
         timeout: float | None = None,
         *,
         ssl_context: ssl.SSLContext | None = None,
+        socks_proxy: object | None = None,
     ):
         if not isinstance(host, str) or not host.strip():
             raise ValueError("Host must be a non-empty string")
@@ -45,9 +55,20 @@ class NodeTestClient:
             raise ValueError("Timeout must be a positive finite number")
         if ssl_context is not None and not isinstance(ssl_context, ssl.SSLContext):
             raise TypeError("ssl_context must be an ssl.SSLContext or None")
+        proxy: tuple[str, int] | None
+        if socks_proxy is not None:
+            proxy = parse_socks_proxy(socks_proxy)
+        elif is_onion_host(host):
+            proxy = (DEFAULT_TOR_HOST, DEFAULT_TOR_SOCKS_PORT)
+        else:
+            proxy = None
         self.host = host
         self.port = port
-        raw_socket = socket.create_connection((host, port), timeout=timeout)
+        self.socks_proxy = proxy
+        if proxy is not None:
+            raw_socket = socks5_connect(host, port, proxy=proxy, timeout=timeout)
+        else:
+            raw_socket = socket.create_connection((host, port), timeout=timeout)
         if ssl_context is not None:
             try:
                 self.client: socket.socket = ssl_context.wrap_socket(

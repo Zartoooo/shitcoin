@@ -27,6 +27,8 @@ standalone miner package, and a network showcase dashboard.
 - Standalone `app` package providing a live network dashboard, Solscan-style explorer
   (blocks, transactions, addresses), and wallet management (generate, save, import, export,
   passphrase-encrypted keystores)
+- Cross-platform Tor support: one-flag onion service hosting, native SOCKS5 client (no
+  torsocks/proxychains needed), automatic `.onion` handling and auto-started local Tor
 - A `testnode` client for sending custom packets to a running node
 
 ## Project Structure
@@ -54,6 +56,7 @@ src/
       peers.py             Peer model, address parsing and peer registry
       server.py            TCP `NodeServer`
       tls.py               Hardened TLS client/server context helpers
+      tor.py               Cross-platform Tor onion service, SOCKS5 client and helpers
   miner/
     miner.py               Mining loop, solver and `Miner` client
     cli.py                 `miner` command-line entry point
@@ -119,6 +122,9 @@ Node options:
 --tls-key PATH              TLS server private key (PEM)
 --tls-ca PATH               CA bundle for peer/client verification
 --tls-require-client-cert   Require trusted client certificates (mTLS)
+--tor                       Expose this node as a Tor onion service
+--tor-dir DIR               Tor data/config directory (default: sc-tor)
+--tor-binary PATH           Path to the tor executable (auto-detected by default)
 ```
 
 ### Mine blocks
@@ -141,8 +147,12 @@ Miner options:
 --address ADDRESS           Reward address
 --wallet-file PATH          Read the reward address from a .scw file
 --max-blocks N              Stop after N accepted blocks (0 = unlimited)
---timeout SECONDS           Node request timeout (default: 5)
+--timeout SECONDS           Node request timeout (default: 5, or 30 with Tor)
 --workers N                 Parallel worker processes (0 = all CPU cores, default: 0)
+--tor                       Connect through Tor (reuses local Tor or starts one)
+--socks-proxy HOST:PORT     Connect through an existing SOCKS5 proxy
+--tor-dir DIR               Auto-started Tor client data dir (default: sc-tor-client)
+--tor-binary PATH           Path to the tor executable (auto-detected by default)
 --tls-ca PATH               CA bundle for verifying a TLS node
 --tls-cert PATH             Client certificate for mutual TLS
 --tls-key PATH              Client private key for mutual TLS
@@ -152,6 +162,46 @@ The miner first scans a small nonce window in-process, then distributes contiguo
 batches across worker processes using `multiprocessing` (`spawn`). A worker pool is kept busy
 until a solution is found or the node's work changes (a new block or mempool update), in which
 case the miner refreshes its template. Use `--workers 1` to force single-process mining.
+
+### Use Tor to connect from outside your LAN
+
+The project supports Tor directly, with no port forwarding and no `torsocks` or
+`proxychains` wrapper required. Install Tor on the machine that needs it:
+
+- macOS: `brew install tor` (or install Tor Browser)
+- Ubuntu/Debian: `sudo apt install tor`
+- Windows: install Tor Browser or the Tor Expert Bundle; the common Tor Browser
+  `tor.exe` locations are auto-detected
+
+On the node machine, start the node with `--tor`:
+
+```bash
+uv run node --tor
+```
+
+The node creates `sc-tor/torrc`, starts Tor, exposes the node port as an onion service, and
+prints the `.onion` address plus the exact miner command. Onion hostname creation can take
+10–60 seconds on first start.
+
+On the miner machine, connect using the printed onion address:
+
+```bash
+uv run miner --tor --host <address>.onion --port 6789 --address <your-SC-address>
+```
+
+`--tor` automatically reuses a local Tor proxy on `127.0.0.1:9050` or `127.0.0.1:9150`
+(Tor Browser). If neither is running, the miner starts a temporary Tor client, so a single
+flag is enough. The miner raises its default request timeout to 30 seconds under Tor. You can
+also pass an existing proxy explicitly with `--socks-proxy 127.0.0.1:9050`. Any `.onion`
+hostname is routed through the default local Tor proxy automatically, including `testnode`:
+
+```bash
+uv run testnode --host <address>.onion --port 6789 --code 3 --message hello --tor
+```
+
+Use `--tor-binary PATH` if Tor is in a non-standard location and `--tor-dir DIR` to choose
+where auto-generated Tor config/data is stored. Node, miner and client configs are plain
+`torrc` files and work the same way on macOS, Linux and Windows.
 
 ### Run the network showcase dashboard
 

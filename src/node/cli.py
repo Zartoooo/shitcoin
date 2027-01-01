@@ -15,6 +15,7 @@ from .core.wallet import Wallet
 from .network.discovery import DEFAULT_DISCOVERY_PORT
 from .network.peers import parse_peer_address
 from .network.server import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_SYNC_INTERVAL, NodeServer
+from .network.tor import TorOnionService
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -103,6 +104,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Require clients and peers to present a trusted TLS certificate",
     )
+    parser.add_argument(
+        "--tor",
+        action="store_true",
+        help="Expose this node as a Tor onion service (requires tor)",
+    )
+    parser.add_argument(
+        "--tor-dir",
+        default="sc-tor",
+        metavar="DIR",
+        help="Tor data directory for onion service keys/config (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--tor-binary",
+        metavar="PATH",
+        help="Path to the tor executable (auto-detected by default)",
+    )
     return parser
 
 
@@ -166,4 +183,30 @@ def main(argv: list[str] | None = None) -> None:
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    server.listen()
+
+    tor_service = None
+    if args.tor:
+        onion_port = args.port if args.port != 0 else DEFAULT_PORT
+        try:
+            tor_service = TorOnionService(
+                server.port,
+                onion_port=onion_port,
+                base_dir=args.tor_dir,
+                tor_binary=args.tor_binary,
+            )
+            onion_host = tor_service.start()
+        except (OSError, ValueError, TypeError) as exc:
+            if tor_service is not None:
+                tor_service.stop()
+            server.shutdown()
+            parser.error(str(exc))
+        print(f"[+] Tor onion service: {onion_host}")
+        print(
+            f"[*] Remote miner: uv run miner --tor --host {onion_host} "
+            f"--port {onion_port} --address <SC-address>"
+        )
+    try:
+        server.listen()
+    finally:
+        if tor_service is not None:
+            tor_service.stop()
