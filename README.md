@@ -128,8 +128,10 @@ Node options:
 --tls-key PATH              TLS server private key (PEM)
 --tls-ca PATH               CA bundle for peer/client verification
 --tls-require-client-cert   Require trusted client certificates (mTLS)
---tor                       Expose this node as a Tor onion service
+--tor                       Expose this node as a Tor onion service and route outbound peers through it
 --tor-dir DIR               Tor data/config directory (default: sc-tor)
+--socks-proxy HOST:PORT     Route outbound peer connections through an existing SOCKS5 proxy
+--tor-client-dir DIR        Auto-started Tor client data dir for .onion peers (default: sc-tor-client)
 --tor-binary PATH           Path to the tor executable (auto-detected by default)
 ```
 
@@ -204,6 +206,29 @@ hostname is routed through the default local Tor proxy automatically, including 
 ```bash
 uv run testnode --host <address>.onion --port 6789 --code 3 --message hello --tor
 ```
+
+Nodes can also connect to other nodes over Tor. With `--tor`, the node's Tor process also
+exposes a local SOCKS5 port that is used for outbound peer connections; without `--tor`, an
+onion bootstrap peer automatically starts a temporary Tor client (or use
+`--socks-proxy HOST:PORT` for an existing proxy):
+
+```bash
+# Node reachable as an onion service that also bootstraps from another onion node
+uv run node --tor --bootstrap <other-address>.onion:6789
+
+# Node that only connects outbound to an onion node
+uv run node --bootstrap <other-address>.onion:6789
+```
+
+Peer sync, broadcast and peer-exchange requests to `.onion` addresses (or through a configured
+SOCKS5 proxy) use a 30 second timeout, and any `.onion` hostname is routed through a local Tor
+proxy automatically.
+
+Nodes that expose an onion service (`--tor`) advertise their own `.onion` address during peer
+exchange. When one node bootstraps from the other, both sides learn each other's advertised
+address and add each other as peers automatically — only one side needs `--bootstrap` (and the
+address is propagated to other peers through normal peer exchange). Nodes that do not host an
+onion service are not advertised over Tor.
 
 Use `--tor-binary PATH` if Tor is in a non-standard location and `--tor-dir DIR` to choose
 where auto-generated Tor config/data is stored. Node, miner and client configs are plain

@@ -30,6 +30,7 @@ from .packets import (
     chain_packet,
     decode_chain_payload,
     decode_packet,
+    decode_peer_advertisement,
     decode_peers_payload,
     encode_packet,
     error_packet,
@@ -46,6 +47,7 @@ from .packets import (
     work_packet,
 )
 from .tls import create_client_ssl_context, create_server_ssl_context
+from .tor import connect_tcp, is_onion_host, parse_socks_proxy
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 6789
@@ -54,6 +56,7 @@ CLIENT_TIMEOUT = 1.0
 PACKET_DEADLINE = 10.0
 DEFAULT_SYNC_INTERVAL = 5.0
 PEER_REQUEST_TIMEOUT = 1.5
+TOR_PEER_REQUEST_TIMEOUT = 30.0
 MAX_CONNECTIONS = 256
 MAX_CONNECTIONS_PER_IP = 16
 MAX_BROADCAST_THREADS = 16
@@ -95,6 +98,8 @@ class NodeServer:
         tls_keyfile: str | None = None,
         tls_ca_file: str | None = None,
         tls_require_client_cert: bool = False,
+        socks_proxy: object | None = None,
+        advertise_peer: str | tuple[str, int] | None = None,
         max_connections: int = MAX_CONNECTIONS,
         max_connections_per_ip: int = MAX_CONNECTIONS_PER_IP,
     ):
@@ -122,6 +127,7 @@ class NodeServer:
             raise ValueError("tls_require_client_cert requires TLS to be configured")
         if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
+        self._socks_proxy = parse_socks_proxy(socks_proxy) if socks_proxy is not None else None
 
         self.host = host
         self.server: socket.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -177,6 +183,8 @@ class NodeServer:
                 broadcast_targets=discovery_targets,
                 bind_host=host,
                 ssl_context=self._tls_client_context,
+                socks_proxy=self._socks_proxy,
+                advertise_peer=advertise_peer,
             )
 
         self.running = threading.Event()
@@ -189,6 +197,22 @@ class NodeServer:
     @property
     def tls_enabled(self) -> bool:
         return self._tls_server_context is not None
+
+    @property
+    def socks_proxy(self) -> tuple[str, int] | None:
+        return self._socks_proxy
+
+    @socks_proxy.setter
+    def socks_proxy(self, value: object | None) -> None:
+        self._socks_proxy = parse_socks_proxy(value) if value is not None else None
+        if self.discovery is not None:
+            self.discovery.socks_proxy = self._socks_proxy
+
+    def set_advertised_peer(self, host: str, port: int) -> None:
+        """Advertise this node's reachable address to peers during peer exchange."""
+        if self.discovery is None:
+            return
+        self.discovery.set_advertised_peer(host, port)
 
     @property
     def peers(self):
@@ -329,14 +353,33 @@ class NodeServer:
         if was_running:
             print("[+] All threads closed, goodbye")
 
+    def _wait_interval(self, interval: float) -> None:
+        deadline = time.monotonic() + interval
+        while self.running.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.running.wait(min(remaining, 0.1))
+
     def _sync_loop(self) -> None:
         while self.running.is_set():
             self.sync_chain()
-            if self.running.wait(self.sync_interval):
-                break
+            self._wait_interval(self.sync_interval)
 
-    def _connect_peer(self, host: str, port: int, timeout: float) -> socket.socket:
-        sock = socket.create_connection((host, port), timeout=timeout)
+    def _peer_timeout_for(self, host: str) -> float:
+        if self._socks_proxy is not None or is_onion_host(host):
+            return TOR_PEER_REQUEST_TIMEOUT
+        return PEER_REQUEST_TIMEOUT
+
+    def _connect_peer(self, host: str, port: int, timeout: float | None = None) -> socket.socket:
+        if timeout is None:
+            timeout = self._peer_timeout_for(host)
+        sock = connect_tcp(
+            host,
+            port,
+            timeout=timeout,
+            socks_proxy=self._socks_proxy,
+        )
         sock.settimeout(timeout)
         if self._tls_client_context is None:
             return sock
@@ -353,7 +396,7 @@ class NodeServer:
             if not self.running.is_set():
                 break
             try:
-                with self._connect_peer(peer.host, peer.port, PEER_REQUEST_TIMEOUT) as sock:
+                with self._connect_peer(peer.host, peer.port) as sock:
                     send_get_chain(sock)
                     packet_type, payload = recv_packet(sock)
                 if packet_type != PacketType.CHAIN:
@@ -390,7 +433,7 @@ class NodeServer:
             framed = frame_packet(encoded_packet)
             for peer in peers:
                 try:
-                    with self._connect_peer(peer.host, peer.port, PEER_REQUEST_TIMEOUT) as sock:
+                    with self._connect_peer(peer.host, peer.port) as sock:
                         sock.sendall(framed)
                 except OSError, ssl.SSLError:
                     continue
@@ -555,7 +598,23 @@ class NodeServer:
             return info_packet(info)
 
         if packet_type == PacketType.GET_PEERS:
+            advertisement = decode_peer_advertisement(message)
+            if advertisement is not None and self.discovery is not None:
+                added = self.discovery.import_peers([advertisement], source="exchange")
+                if added:
+                    print(
+                        f"    -> learned peer {advertisement['host']}:"
+                        f"{advertisement['port']}"
+                    )
             entries = [peer_entry.to_dict() for peer_entry in self.peers]
+            own = self.discovery.self_peer_entry() if self.discovery is not None else None
+            if own is not None:
+                entries = [own] + [
+                    entry
+                    for entry in entries
+                    if (entry.get("host"), entry.get("port"))
+                    != (own.get("host"), own.get("port"))
+                ]
             print(f"    -> returning {len(entries)} peer(s)")
             return peers_packet(entries)
 

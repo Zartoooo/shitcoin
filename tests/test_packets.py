@@ -223,6 +223,32 @@ class PacketEncodingTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 packets.decode_peers_payload(payload)
 
+    def test_peer_advertisement(self) -> None:
+        self.assertEqual(
+            packets.get_peers_packet(), packets.encode_packet(PacketType.GET_PEERS)
+        )
+        self.assertIsNone(packets.decode_peer_advertisement(b""))
+
+        peer = {"host": "abc.onion", "port": 6789, "node_id": "node-a"}
+        packet = packets.get_peers_packet(peer)
+        packet_type, payload = packets.decode_packet(packet)
+        self.assertEqual(packet_type, PacketType.GET_PEERS)
+        self.assertEqual(packets.decode_peer_advertisement(payload), peer)
+
+        invalid = [
+            b"not json",
+            json.dumps([]).encode(),
+            json.dumps({"peers": []}).encode(),
+            json.dumps({"peer": {"host": "", "port": 1}}).encode(),
+            json.dumps({"peer": {"host": "a", "port": True}}).encode(),
+            json.dumps({"peer": {"host": "a", "port": 0}}).encode(),
+            json.dumps({"peer": {"host": "a", "port": 1, "node_id": 1}}).encode(),
+            b"\xff",
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                packets.decode_peer_advertisement(payload)
+
     def test_send_and_receive_over_socketpair(self) -> None:
         left, right = socket.socketpair()
         self.addCleanup(left.close)

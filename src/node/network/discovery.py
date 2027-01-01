@@ -23,11 +23,13 @@ from .peers import (
     parse_peer_address,
     validate_node_id,
 )
+from .tor import connect_tcp, is_onion_host, parse_socks_proxy
 
 DEFAULT_DISCOVERY_PORT = 21843
 DEFAULT_BROADCAST_INTERVAL = 5.0
 DEFAULT_REFRESH_INTERVAL = 30.0
 DEFAULT_REQUEST_TIMEOUT = 2.0
+TOR_REQUEST_TIMEOUT = 30.0
 DISCOVERY_MAGIC = b"SCND1"
 MAX_DISCOVERY_PACKET = 4096
 
@@ -74,6 +76,8 @@ class NodeDiscovery:
         bind_host: str = "0.0.0.0",
         verbose: bool = True,
         ssl_context=None,
+        socks_proxy: object | None = None,
+        advertise_peer: str | tuple[str, int] | None = None,
     ):
         if not isinstance(node_id, str) or not node_id:
             raise ValueError("node_id must be a non-empty string")
@@ -107,6 +111,11 @@ class NodeDiscovery:
         self.bind_host = bind_host
         self.verbose = verbose
         self._ssl_context = ssl_context
+        self._socks_proxy = parse_socks_proxy(socks_proxy) if socks_proxy is not None else None
+        self._advertised_peer: tuple[str, int] | None = None
+        if advertise_peer is not None:
+            host, port = parse_peer_address(advertise_peer)
+            self._advertised_peer = (host, port)
 
         self.manager = PeerManager()
         self._bootstrap = [parse_peer_address(p) for p in (bootstrap_peers or [])]
@@ -141,6 +150,28 @@ class NodeDiscovery:
     @property
     def running(self) -> bool:
         return self._running.is_set()
+
+    @property
+    def socks_proxy(self) -> tuple[str, int] | None:
+        return self._socks_proxy
+
+    @socks_proxy.setter
+    def socks_proxy(self, value: object | None) -> None:
+        self._socks_proxy = parse_socks_proxy(value) if value is not None else None
+
+    @property
+    def advertised_peer(self) -> tuple[str, int] | None:
+        return self._advertised_peer
+
+    def set_advertised_peer(self, host: str, port: int) -> None:
+        """Advertise this node's reachable address to peers during peer exchange."""
+        self._advertised_peer = parse_peer_address((host, port))
+
+    def self_peer_entry(self) -> dict[str, object] | None:
+        if self._advertised_peer is None:
+            return None
+        host, port = self._advertised_peer
+        return {"host": host, "port": port, "node_id": self.node_id}
 
     def peers(self) -> list[Peer]:
         return self.manager.peers()
@@ -243,6 +274,8 @@ class NodeDiscovery:
     def _is_self(self, host: str, port: int, node_id: str | None = None) -> bool:
         if node_id and node_id == self.node_id:
             return True
+        if self._advertised_peer is not None and (host, port) == self._advertised_peer:
+            return True
         return port == self.tcp_port and host in self._local_addresses
 
     def announce(self) -> None:
@@ -316,15 +349,26 @@ class NodeDiscovery:
 
             self._handle_announcement(data, address)
 
+    def _request_timeout_for(self, host: str) -> float:
+        if self._socks_proxy is not None or is_onion_host(host):
+            return max(self.request_timeout, TOR_REQUEST_TIMEOUT)
+        return self.request_timeout
+
     def query_peer(self, host: str, port: int) -> list[dict[str, object]]:
-        with socket.create_connection((host, port), timeout=self.request_timeout) as raw_sock:
-            raw_sock.settimeout(self.request_timeout)
+        timeout = self._request_timeout_for(host)
+        with connect_tcp(
+            host,
+            port,
+            timeout=timeout,
+            socks_proxy=self._socks_proxy,
+        ) as raw_sock:
+            raw_sock.settimeout(timeout)
             sock = raw_sock
             if self._ssl_context is not None:
                 sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=host)
-                sock.settimeout(self.request_timeout)
+                sock.settimeout(timeout)
             try:
-                send_get_peers(sock)
+                send_get_peers(sock, self.self_peer_entry())
                 packet_type, payload = recv_packet(sock)
             finally:
                 if sock is not raw_sock:
@@ -349,8 +393,15 @@ class NodeDiscovery:
             if added and self.verbose:
                 print(f"[*] Peer exchange with {peer.host}:{peer.port} added {added} peer(s)")
 
+    def _wait_interval(self, interval: float) -> None:
+        deadline = time.monotonic() + interval
+        while self._running.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._running.wait(min(remaining, 0.1))
+
     def _peer_loop(self) -> None:
         while self._running.is_set():
             self.refresh_peers()
-            if self._running.wait(self.refresh_interval):
-                break
+            self._wait_interval(self.refresh_interval)

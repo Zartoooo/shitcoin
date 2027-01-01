@@ -221,6 +221,120 @@ class TorTransportTests(unittest.TestCase):
         self.assertEqual(server.blockchain.height, 2)
         self.assertGreaterEqual(len(proxy.requests), 3)
 
+    def test_node_bootstraps_and_syncs_over_socks5(self) -> None:
+        source = self.start_node()
+        proxy = FakeSocks5Proxy()
+        proxy.start()
+        self.addCleanup(proxy.close)
+
+        chain = Blockchain(
+            target_block_time=10.0,
+            adjustment_interval=3,
+            initial_difficulty=1.0,
+        )
+        follower = NodeServer(
+            host="127.0.0.1",
+            port=0,
+            discovery=True,
+            discovery_port=0,
+            discovery_broadcast=False,
+            bootstrap_peers=[("fake.onion", source.port)],
+            sync_interval=0.05,
+            blockchain=chain,
+            socks_proxy=(proxy.host, proxy.port),
+        )
+        thread = threading.Thread(target=follower.listen, daemon=True)
+        thread.start()
+        self.assertTrue(wait_for(follower.running.is_set), "follower did not start")
+
+        def stop_follower() -> None:
+            follower.shutdown()
+            thread.join(timeout=2)
+            with contextlib.suppress(OSError):
+                follower.server.close()
+
+        self.addCleanup(stop_follower)
+
+        miner = Miner(
+            "fake.onion",
+            source.port,
+            Wallet(),
+            timeout=3,
+            workers=1,
+            socks_proxy=(proxy.host, proxy.port),
+        )
+        result = miner.mine_once()
+        self.assertTrue(result.accepted, result.message)
+
+        self.assertTrue(
+            wait_for(lambda: follower.blockchain.height == 1, timeout=5.0),
+            "follower did not sync the chain over Tor",
+        )
+        self.assertIn(("fake.onion", source.port), proxy.requests)
+        self.assertEqual(follower.socks_proxy, (proxy.host, proxy.port))
+
+    def test_peer_exchange_learns_both_onion_addresses(self) -> None:
+        proxy = FakeSocks5Proxy()
+        proxy.start()
+        self.addCleanup(proxy.close)
+
+        def start_advertised(advertise_host: str, **kwargs) -> NodeServer:
+            server = NodeServer(
+                host="127.0.0.1",
+                port=0,
+                discovery=True,
+                discovery_port=0,
+                discovery_broadcast=False,
+                sync_interval=0,
+                blockchain=Blockchain(
+                    target_block_time=10.0,
+                    adjustment_interval=3,
+                    initial_difficulty=1.0,
+                ),
+                socks_proxy=(proxy.host, proxy.port),
+                **kwargs,
+            )
+            server.set_advertised_peer(advertise_host, server.port)
+            thread = threading.Thread(target=server.listen, daemon=True)
+            thread.start()
+            self.assertTrue(wait_for(server.running.is_set), "node did not start")
+
+            def stop() -> None:
+                server.shutdown()
+                thread.join(timeout=2)
+                with contextlib.suppress(OSError):
+                    server.server.close()
+
+            self.addCleanup(stop)
+            return server
+
+        alpha = start_advertised("alpha.onion", peer_refresh_interval=0.1)
+        beta = start_advertised(
+            "beta.onion",
+            bootstrap_peers=[("alpha.onion", alpha.port)],
+            peer_refresh_interval=0.1,
+        )
+
+        self.assertTrue(
+            wait_for(
+                lambda: any(peer.host == "beta.onion" for peer in alpha.peers),
+                timeout=5.0,
+            ),
+            "alpha did not learn beta via peer advertisement",
+        )
+        self.assertTrue(
+            wait_for(
+                lambda: any(peer.host == "alpha.onion" for peer in beta.peers),
+                timeout=5.0,
+            ),
+            "beta did not learn alpha via peer advertisement",
+        )
+        self.assertEqual(
+            [peer.host for peer in alpha.peers].count("alpha.onion"),
+            0,
+            "node recorded its own advertisement as a peer",
+        )
+
     def test_onion_host_uses_default_tor_proxy(self) -> None:
         server = self.start_node()
         captured: dict[str, object] = {}
@@ -395,6 +509,18 @@ class TorTransportTests(unittest.TestCase):
         self.assertTrue(node_args.tor)
         self.assertEqual(node_args.tor_dir, "/tmp/tor")
         self.assertEqual(node_args.tor_binary, "/tmp/tor-bin")
+        proxy_node_args = build_node_parser().parse_args(
+            [
+                "--bootstrap",
+                "abc.onion:6789",
+                "--socks-proxy",
+                "127.0.0.1:9050",
+                "--tor-client-dir",
+                "/tmp/client",
+            ]
+        )
+        self.assertEqual(proxy_node_args.socks_proxy, "127.0.0.1:9050")
+        self.assertEqual(proxy_node_args.tor_client_dir, "/tmp/client")
 
         miner_parser = build_miner_parser()
         miner_args = miner_parser.parse_args(["--tor", "--tor-dir", "/tmp/client"])

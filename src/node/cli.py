@@ -15,7 +15,13 @@ from .core.wallet import Wallet
 from .network.discovery import DEFAULT_DISCOVERY_PORT
 from .network.peers import parse_peer_address
 from .network.server import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_SYNC_INTERVAL, NodeServer
-from .network.tor import TorOnionService
+from .network.tor import (
+    DEFAULT_TOR_CLIENT_DIR,
+    TorClientProxy,
+    TorOnionService,
+    is_onion_host,
+    parse_socks_proxy,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,13 +113,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tor",
         action="store_true",
-        help="Expose this node as a Tor onion service (requires tor)",
+        help=(
+            "Expose this node as a Tor onion service and route outbound peer "
+            "connections through the same Tor process (requires tor)"
+        ),
     )
     parser.add_argument(
         "--tor-dir",
         default="sc-tor",
         metavar="DIR",
         help="Tor data directory for onion service keys/config (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--socks-proxy",
+        metavar="HOST:PORT",
+        help="Route outbound peer connections through an existing SOCKS5 proxy",
+    )
+    parser.add_argument(
+        "--tor-client-dir",
+        default=DEFAULT_TOR_CLIENT_DIR,
+        metavar="DIR",
+        help=(
+            "Data directory for an auto-started Tor client when bootstrapping "
+            "to .onion peers without --tor (default: %(default)s)"
+        ),
     )
     parser.add_argument(
         "--tor-binary",
@@ -145,6 +168,12 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--tls-cert and --tls-key must be provided together")
     if args.tls_require_client_cert and args.tls_cert is None:
         parser.error("--tls-require-client-cert requires --tls-cert and --tls-key")
+    socks_proxy: tuple[str, int] | None = None
+    if args.socks_proxy:
+        try:
+            socks_proxy = parse_socks_proxy(args.socks_proxy)
+        except (TypeError, ValueError) as exc:
+            parser.error(str(exc))
 
     try:
         bootstrap_peers = [parse_peer_address(entry) for entry in args.bootstrap]
@@ -165,6 +194,24 @@ def main(argv: list[str] | None = None) -> None:
     print(f"secret -> {wallet.get_secret_string()}")
     save_wallet_file(wallet)
 
+    tor_client: TorClientProxy | None = None
+    if (
+        socks_proxy is None
+        and not args.tor
+        and any(is_onion_host(host) for host, _ in bootstrap_peers)
+    ):
+        try:
+            tor_client = TorClientProxy(
+                base_dir=args.tor_client_dir,
+                tor_binary=args.tor_binary,
+            )
+            socks_proxy = tor_client.start()
+        except (OSError, ValueError, TypeError) as exc:
+            if tor_client is not None:
+                tor_client.stop()
+            parser.error(str(exc))
+        print(f"[*] Outbound Tor proxy: {socks_proxy[0]}:{socks_proxy[1]}")
+
     try:
         server = NodeServer(
             host=args.host,
@@ -180,8 +227,11 @@ def main(argv: list[str] | None = None) -> None:
             tls_keyfile=args.tls_key,
             tls_ca_file=args.tls_ca,
             tls_require_client_cert=args.tls_require_client_cert,
+            socks_proxy=socks_proxy,
         )
     except (OSError, ValueError) as exc:
+        if tor_client is not None:
+            tor_client.stop()
         parser.error(str(exc))
 
     tor_service = None
@@ -195,9 +245,13 @@ def main(argv: list[str] | None = None) -> None:
                 tor_binary=args.tor_binary,
             )
             onion_host = tor_service.start()
+            server.socks_proxy = tor_service.socks_proxy
+            server.set_advertised_peer(onion_host, onion_port)
         except (OSError, ValueError, TypeError) as exc:
             if tor_service is not None:
                 tor_service.stop()
+            if tor_client is not None:
+                tor_client.stop()
             server.shutdown()
             parser.error(str(exc))
         print(f"[+] Tor onion service: {onion_host}")
@@ -205,8 +259,11 @@ def main(argv: list[str] | None = None) -> None:
             f"[*] Remote miner: uv run miner --tor --host {onion_host} "
             f"--port {onion_port} --address <SC-address>"
         )
+        print(f"[*] Outbound Tor proxy: {tor_service.socks_proxy[0]}:{tor_service.socks_proxy[1]}")
     try:
         server.listen()
     finally:
         if tor_service is not None:
             tor_service.stop()
+        if tor_client is not None:
+            tor_client.stop()

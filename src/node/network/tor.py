@@ -208,6 +208,26 @@ def socks5_connect(
         raise TorError(f"SOCKS5 handshake with {proxy_host}:{proxy_port} failed: {exc}") from exc
 
 
+def connect_tcp(
+    host: str,
+    port: int,
+    *,
+    timeout: float | None = None,
+    socks_proxy: object | None = None,
+) -> socket.socket:
+    """Open a TCP connection directly or through SOCKS5 when required.
+
+    An explicit ``socks_proxy`` routes every connection through the proxy.
+    Without one, ``*.onion`` hosts use the default local Tor SOCKS port.
+    """
+    proxy = parse_socks_proxy(socks_proxy) if socks_proxy is not None else None
+    if proxy is None and is_onion_host(host):
+        proxy = (DEFAULT_TOR_HOST, DEFAULT_TOR_SOCKS_PORT)
+    if proxy is not None:
+        return socks5_connect(host, port, proxy=proxy, timeout=timeout)
+    return socket.create_connection((host, port), timeout=timeout)
+
+
 def find_tor_binary(explicit: str | os.PathLike[str] | None = None) -> str:
     """Locate a Tor executable using an explicit path, PATH or common bundles."""
     if explicit is not None:
@@ -462,6 +482,7 @@ class TorOnionService(_TorProcess):
         ):
             raise ValueError("Onion port must be an integer between 1 and 65535")
         self.onion_host: str | None = None
+        self.socks_proxy: tuple[str, int] | None = None
         self.config: TorConfig | None = None
         self.instance_dir: Path | None = None
 
@@ -471,9 +492,10 @@ class TorOnionService(_TorProcess):
         base = Path(self.base_dir).expanduser()
         instance_dir = base / f"run-{os.getpid()}-{secrets.token_hex(3)}"
         self.instance_dir = instance_dir
+        socks_port = _find_free_port()
         config = write_tor_config(
             base,
-            socks_port=None,
+            socks_port=socks_port,
             hidden_service_port=self.onion_port,
             target_host=self.target_host,
             target_port=self.target_port,
@@ -500,6 +522,7 @@ class TorOnionService(_TorProcess):
                         hostname = ""
                     if hostname.endswith(".onion"):
                         self.onion_host = hostname
+                        self.socks_proxy = (DEFAULT_TOR_HOST, socks_port)
                         return hostname
                 time.sleep(0.2)
             tail = _log_tail(config.log_path)
@@ -511,6 +534,7 @@ class TorOnionService(_TorProcess):
 
     def stop(self) -> None:
         super().stop()
+        self.socks_proxy = None
         instance_dir = self.instance_dir
         self.instance_dir = None
         if instance_dir is not None and self.onion_host is not None:

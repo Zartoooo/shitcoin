@@ -341,8 +341,50 @@ def decode_accepted_hash(payload: bytes) -> str:
     return payload.hex()
 
 
-def get_peers_packet() -> bytes:
-    return encode_packet(PacketType.GET_PEERS)
+def _decode_peer_entry(entry: object) -> dict[str, object]:
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid peer entry")
+    host = entry.get("host")
+    port = entry.get("port")
+    node_id = entry.get("node_id")
+    if not isinstance(host, str) or not host:
+        raise ValueError("Invalid peer host")
+    try:
+        host = validate_host(host)
+    except ValueError as exc:
+        raise ValueError("Invalid peer host") from exc
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("Invalid peer port")
+    try:
+        node_id = validate_node_id(node_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid peer node_id") from exc
+
+    cleaned: dict[str, object] = {"host": host, "port": port}
+    if node_id:
+        cleaned["node_id"] = node_id
+    return cleaned
+
+
+def get_peers_packet(peer: dict[str, object] | None = None) -> bytes:
+    if peer is None:
+        return encode_packet(PacketType.GET_PEERS)
+    advertised = _decode_peer_entry(peer)
+    payload = json.dumps({"peer": advertised}, separators=(",", ":")).encode("utf-8")
+    return encode_packet(PacketType.GET_PEERS, payload)
+
+
+def decode_peer_advertisement(payload: bytes) -> dict[str, object] | None:
+    """Decode an optional self-advertisement attached to a GET_PEERS request."""
+    if not payload:
+        return None
+    try:
+        data = strict_json_loads(payload)
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise ValueError("Invalid peer advertisement") from exc
+    if not isinstance(data, dict) or "peer" not in data:
+        raise ValueError("Invalid peer advertisement")
+    return _decode_peer_entry(data["peer"])
 
 
 def peers_payload(peers: list[dict[str, object]]) -> bytes:
@@ -363,33 +405,7 @@ def decode_peers_payload(payload: bytes) -> list[dict[str, object]]:
         raise ValueError("Invalid peer list payload")
     if len(data["peers"]) > MAX_PEERS_PER_PAYLOAD:
         raise ValueError("Peer list payload is too large")
-
-    peers: list[dict[str, object]] = []
-    for entry in data["peers"]:
-        if not isinstance(entry, dict):
-            raise ValueError("Invalid peer entry")
-        host = entry.get("host")
-        port = entry.get("port")
-        node_id = entry.get("node_id")
-        if not isinstance(host, str) or not host:
-            raise ValueError("Invalid peer host")
-        try:
-            host = validate_host(host)
-        except ValueError as exc:
-            raise ValueError("Invalid peer host") from exc
-        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise ValueError("Invalid peer port")
-        try:
-            node_id = validate_node_id(node_id)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Invalid peer node_id") from exc
-
-        cleaned: dict[str, object] = {"host": host, "port": port}
-        if node_id:
-            cleaned["node_id"] = node_id
-        peers.append(cleaned)
-
-    return peers
+    return [_decode_peer_entry(entry) for entry in data["peers"]]
 
 
 def error_packet(message: str) -> bytes:
@@ -476,8 +492,8 @@ def send_info(sock, info: dict[str, object]) -> int:
     return _send_encoded(sock, info_packet(info))
 
 
-def send_get_peers(sock) -> int:
-    return _send_encoded(sock, get_peers_packet())
+def send_get_peers(sock, peer: dict[str, object] | None = None) -> int:
+    return _send_encoded(sock, get_peers_packet(peer))
 
 
 def send_peers(sock, peers: list[dict[str, object]]) -> int:
